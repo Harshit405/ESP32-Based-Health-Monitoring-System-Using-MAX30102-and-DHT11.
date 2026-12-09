@@ -87,8 +87,6 @@ This project is developed for educational and demonstration purposes only. It is
 
 **S. Harshit Settipalli**
 
-Mechatronics Engineering | Embedded Systems | IoT
-
 ---
 
 <p align="center">
