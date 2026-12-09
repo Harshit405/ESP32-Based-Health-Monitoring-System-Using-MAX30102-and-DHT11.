@@ -1,5 +1,5 @@
 
-# ❤️ ESP32-Based Health Monitoring System
+# ❤️ ESP32-Based Health Monitoring System Using MAX30102 and DHT11.
 
 <p align="center">
   <b>Real-Time Heart Rate, SpO2 & Temperature Monitoring Using ESP32</b>
