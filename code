@@ -1,0 +1,405 @@
+
+#include <Wire.h>
+#include "MAX30105.h"
+#include "heartRate.h"
+#include "DHT.h"
+#include <WiFi.h>
+#include <WebServer.h>
+
+// ---------------- PIN CONFIGURATION ----------------
+#define DHTPIN 4
+#define DHTTYPE DHT11
+
+#define SDA_PIN 21
+#define SCL_PIN 22
+
+// ---------------- OBJECTS ----------------
+MAX30105 particleSensor;
+DHT dht(DHTPIN, DHTTYPE);
+WebServer server(80);
+
+// ---------------- WIFI HOTSPOT ----------------
+const char* ssid = "Health_Monitor";
+const char* password = "12345678";
+
+// ---------------- SENSOR DATA ----------------
+float heartRate = 0;
+float spo2 = 0;
+float temperature = 0;
+float humidity = 0;
+
+float bpmSum = 0;
+int bpmCount = 0;
+
+long lastBeat = 0;
+unsigned long lastDHTRead = 0;
+unsigned long lastSpO2Read = 0;
+
+bool fingerDetected = false;
+bool sensorConnected = false;
+
+// ---------------- SPO2 SAMPLE BUFFER ----------------
+const int BUFFER_SIZE = 100;
+
+uint32_t redBuffer[BUFFER_SIZE];
+uint32_t irBuffer[BUFFER_SIZE];
+
+int sampleIndex = 0;
+bool bufferReady = false;
+
+// ---------------- DASHBOARD ----------------
+const char webpage[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Health Monitoring System</title>
+
+<style>
+body {
+  margin: 0;
+  font-family: Arial, sans-serif;
+  background: #101827;
+  color: white;
+  text-align: center;
+}
+
+header {
+  padding: 25px;
+  background: #17243a;
+}
+
+h1 { color: #38bdf8; }
+
+.container {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 18px;
+  padding: 20px;
+  max-width: 950px;
+  margin: auto;
+}
+
+.card {
+  background: #1e293b;
+  border-radius: 15px;
+  padding: 25px 15px;
+  box-shadow: 0 4px 15px #0005;
+}
+
+.value {
+  font-size: 38px;
+  font-weight: bold;
+  margin: 15px 0;
+}
+
+.label {
+  color: #94a3b8;
+}
+
+.heart { color: #fb7185; }
+.oxygen { color: #38bdf8; }
+.temp { color: #fbbf24; }
+.humidity { color: #4ade80; }
+
+.status {
+  padding: 15px;
+  color: #38bdf8;
+}
+
+footer {
+  color: #94a3b8;
+  padding: 20px;
+}
+</style>
+</head>
+
+<body>
+
+<header>
+<h1>❤️ Health Monitoring System</h1>
+<p>ESP32 | MAX30102 | DHT11</p>
+</header>
+
+<div class="container">
+
+<div class="card">
+<h2>❤️ Heart Rate</h2>
+<div class="value heart" id="bpm">--</div>
+<div class="label">Beats Per Minute (BPM)</div>
+</div>
+
+<div class="card">
+<h2>🩸 SpO2</h2>
+<div class="value oxygen" id="spo2">--</div>
+<div class="label">Blood Oxygen (%)</div>
+</div>
+
+<div class="card">
+<h2>🌡️ Temperature</h2>
+<div class="value temp" id="temp">--</div>
+<div class="label">Ambient Temperature (°C)</div>
+</div>
+
+<div class="card">
+<h2>💧 Humidity</h2>
+<div class="value humidity" id="humidity">--</div>
+<div class="label">Humidity (%)</div>
+</div>
+
+</div>
+
+<div class="status" id="status">
+Connecting to sensors...
+</div>
+
+<footer>
+ESP32 IoT Health Monitoring System<br>
+Automatic live updates
+</footer>
+
+<script>
+async function updateData() {
+  try {
+    const response = await fetch('/data');
+    const data = await response.json();
+
+    document.getElementById('bpm').innerText =
+      data.bpm > 0 ? data.bpm : '--';
+
+    document.getElementById('spo2').innerText =
+      data.spo2 >= 70 ? data.spo2 + '%' : '--';
+
+    document.getElementById('temp').innerText =
+      data.temp !== -999 ? data.temp + ' °C' : '--';
+
+    document.getElementById('humidity').innerText =
+      data.humidity !== -999 ? data.humidity + '%' : '--';
+
+    document.getElementById('status').innerText =
+      data.finger ? 'Finger detected | Sensor active' :
+      'Place your finger on MAX30102';
+
+  } catch(error) {
+    document.getElementById('status').innerText =
+      'Connection error';
+  }
+}
+
+setInterval(updateData, 1000);
+updateData();
+</script>
+
+</body>
+</html>
+)rawliteral";
+
+// ---------------- SPO2 CALCULATION ----------------
+// Experimental ratio-based estimate, not a medical algorithm.
+void calculateSpO2() {
+
+  uint32_t redMin = UINT32_MAX;
+  uint32_t redMax = 0;
+  uint32_t irMin = UINT32_MAX;
+  uint32_t irMax = 0;
+
+  double redSum = 0;
+  double irSum = 0;
+
+  for (int i = 0; i < BUFFER_SIZE; i++) {
+
+    redSum += redBuffer[i];
+    irSum += irBuffer[i];
+
+    if (redBuffer[i] < redMin) redMin = redBuffer[i];
+    if (redBuffer[i] > redMax) redMax = redBuffer[i];
+
+    if (irBuffer[i] < irMin) irMin = irBuffer[i];
+    if (irBuffer[i] > irMax) irMax = irBuffer[i];
+  }
+
+  double redDC = redSum / BUFFER_SIZE;
+  double irDC = irSum / BUFFER_SIZE;
+
+  if (redDC <= 0 || irDC <= 0) return;
+
+  double redAC = redMax - redMin;
+  double irAC = irMax - irMin;
+
+  if (irAC < 100 || redAC < 100) return;
+
+  double ratio = (redAC / redDC) / (irAC / irDC);
+
+  double estimatedSpO2 = 110.0 - (25.0 * ratio);
+
+  if (estimatedSpO2 >= 70 && estimatedSpO2 <= 100) {
+    spo2 = estimatedSpO2;
+  }
+}
+
+// ---------------- DASHBOARD DATA ----------------
+void handleData() {
+
+  String json = "{";
+
+  json += "\"bpm\":" + String(heartRate, 1) + ",";
+  json += "\"spo2\":" + String(spo2, 1) + ",";
+  json += "\"temp\":" + String(temperature, 1) + ",";
+  json += "\"humidity\":" + String(humidity, 1) + ",";
+  json += "\"finger\":";
+  json += (fingerDetected ? "true" : "false");
+
+  json += "}";
+
+  server.send(200, "application/json", json);
+}
+
+// ---------------- SETUP ----------------
+void setup() {
+
+  Serial.begin(115200);
+
+  Wire.begin(SDA_PIN, SCL_PIN);
+
+  dht.begin();
+
+  Serial.println();
+  Serial.println("ESP32 Health Monitoring System");
+
+  // Initialize MAX30102
+  if (!particleSensor.begin(Wire, I2C_SPEED_FAST)) {
+
+    Serial.println("MAX30102 not detected!");
+
+    sensorConnected = false;
+
+  } else {
+
+    sensorConnected = true;
+
+    particleSensor.setup(
+      60,    // LED brightness
+      4,     // Sample average
+      2,     // Red + IR LEDs
+      100,   // Sample rate
+      411,   // Pulse width
+      4096   // ADC range
+    );
+
+    particleSensor.setPulseAmplitudeRed(0x1F);
+    particleSensor.setPulseAmplitudeIR(0x1F);
+
+    Serial.println("MAX30102 initialized");
+  }
+
+  // Start Wi-Fi hotspot
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(ssid, password);
+
+  Serial.println("WiFi Hotspot Started");
+  Serial.print("IP Address: ");
+  Serial.println(WiFi.softAPIP());
+
+  // Web server routes
+  server.on("/", []() {
+    server.send_P(200, "text/html", webpage);
+  });
+
+  server.on("/data", handleData);
+
+  server.begin();
+
+  Serial.println("Web Dashboard Started");
+}
+
+// ---------------- MAIN LOOP ----------------
+void loop() {
+
+  server.handleClient();
+
+  // Read MAX30102
+  if (sensorConnected && particleSensor.available()) {
+
+    uint32_t irValue = particleSensor.getIR();
+    uint32_t redValue = particleSensor.getRed();
+
+    particleSensor.nextSample();
+
+    fingerDetected = (irValue > 50000);
+
+    if (fingerDetected) {
+
+      // Heart rate detection
+      if (checkForBeat(irValue)) {
+
+        long currentTime = millis();
+
+        long beatInterval = currentTime - lastBeat;
+        lastBeat = currentTime;
+
+        if (beatInterval > 300 && beatInterval < 2000) {
+
+          float bpm = 60000.0 / beatInterval;
+
+          if (bpm >= 40 && bpm <= 180) {
+
+            bpmSum += bpm;
+            bpmCount++;
+
+            if (bpmCount >= 4) {
+              heartRate = bpmSum / bpmCount;
+              bpmSum = 0;
+              bpmCount = 0;
+            }
+          }
+        }
+      }
+
+      // Store samples for SpO2 estimate
+      redBuffer[sampleIndex] = redValue;
+      irBuffer[sampleIndex] = irValue;
+
+      sampleIndex++;
+
+      if (sampleIndex >= BUFFER_SIZE) {
+        sampleIndex = 0;
+        bufferReady = true;
+      }
+
+      if (bufferReady &&
+          millis() - lastSpO2Read >= 1000) {
+
+        calculateSpO2();
+        lastSpO2Read = millis();
+      }
+
+    } else {
+
+      heartRate = 0;
+      spo2 = 0;
+      bpmSum = 0;
+      bpmCount = 0;
+
+      sampleIndex = 0;
+      bufferReady = false;
+      lastBeat = 0;
+    }
+  }
+
+  // Read DHT11 every 2 seconds
+  if (millis() - lastDHTRead >= 2000) {
+
+    lastDHTRead = millis();
+
+    float t = dht.readTemperature();
+    float h = dht.readHumidity();
+
+    if (!isnan(t)) {
+      temperature = t;
+    }
+
+    if (!isnan(h)) {
+      humidity = h;
+    }
+  }
+}
